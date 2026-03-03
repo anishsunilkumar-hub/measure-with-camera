@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Cam Measure — index.html</title>
+<style>
+  :root{
+    --bg:#06121a; --glass: rgba(255,255,255,0.04);
+    --accent:#00e0a0; --muted:rgba(255,255,255,0.7);
+  }
+  *{box-sizing:border-box}
+  body{margin:0;height:100vh;font-family:system-ui,Segoe UI,Roboto,Arial;background:linear-gradient(180deg,#021220,#06121a);color:#fff;overflow:hidden}
+  video#camera{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;z-index:0;filter:contrast(0.95) brightness(0.95)}
+  #top {position:fixed;left:50%;transform:translateX(-50%);top:10px;z-index:12;padding:8px 12px;border-radius:12px;background:linear-gradient(90deg,var(--glass),rgba(255,255,255,0.02));backdrop-filter:blur(6px);display:flex;gap:8px;align-items:center}
+  #top .title{font-weight:700;margin-right:8px}
+  .btn{background:transparent;border:1px solid rgba(255,255,255,0.08);padding:8px 10px;border-radius:9px;color:var(--muted);cursor:pointer;font-weight:600}
+  .btn.primary{background:linear-gradient(90deg,var(--accent),#00b38f);color:#012;border:none}
+  #measureBox{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;z-index:12;padding:10px 14px;border-radius:12px;background:rgba(0,0,0,0.45);backdrop-filter:blur(6px);font-weight:700}
+  #hint{position:fixed;right:12px;top:76px;z-index:11;padding:10px 12px;border-radius:10px;background:var(--glass);color:var(--muted);font-size:13px;max-width:220px}
+  #overlay{position:fixed;inset:0;z-index:5;pointer-events:none}
+  #cross{position:fixed;left:50%;top:50%;width:36px;height:36px;margin-left:-18px;margin-top:-18px;z-index:6;pointer-events:none;opacity:0.85}
+  #cross:before,#cross:after{content:"";position:absolute;background:var(--accent)}
+  #cross:before{left:50%;top:0;width:2px;height:100%;transform:translateX(-50%)}
+  #cross:after{left:0;top:50%;height:2px;width:100%;transform:translateY(-50%)}
+  small.note{display:block;color:var(--muted);font-weight:600;font-size:12px;margin-left:6px}
+  @media (max-width:420px){ #top{left:10px;transform:none;right:10px} #measureBox{left:10px;transform:none;right:10px} #hint{display:none} }
+</style>
+</head>
+<body>
+
+<video id="camera" autoplay playsinline></video>
+
+<div id="top">
+  <div class="title">Cam Measure</div>
+  <button class="btn" id="calibrateBtn">📏 Calibrate</button>
+  <button class="btn" id="skipBtn">⚠️ Skip (pixels)</button>
+  <button class="btn" id="resetBtn">🔄 Reset</button>
+  <small class="note">Tip: use a credit card (8.56 cm) for good results</small>
+</div>
+
+<canvas id="overlay"></canvas>
+<div id="cross" aria-hidden="true"></div>
+<div id="hint">Click two points (tap screen) — first set reference via Calibrate for cm results.</div>
+<div id="measureBox">Tap two points to measure</div>
+
+<script>
+(async function(){
+  const video = document.getElementById('camera');
+  const overlay = document.getElementById('overlay');
+  const ctx = overlay.getContext('2d');
+  const measureBox = document.getElementById('measureBox');
+  const calibrateBtn = document.getElementById('calibrateBtn');
+  const resetBtn = document.getElementById('resetBtn');
+  const skipBtn = document.getElementById('skipBtn');
+
+  let calibrationFactor = null; // cm per pixel when calibrated
+  let tempCalPoints = [];       // for calibration taps
+  let measurePoints = [];       // for measurement taps
+  let mode = 'idle';            // 'idle' | 'calibrating' | 'measuring' | 'skip'
+
+  // start camera (must be HTTPS or localhost)
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+    video.srcObject = stream;
+  } catch (e) {
+    alert('Camera error: ' + e.message + '\nMake sure you open this page from HTTPS or localhost and allow camera permission.');
+    throw e;
+  }
+
+  // resize canvas
+  function resize(){
+    overlay.width = window.innerWidth;
+    overlay.height = window.innerHeight;
+    draw();
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // draw markers/lines
+  function draw(){
+    ctx.clearRect(0,0,overlay.width,overlay.height);
+    // calibration points (blue)
+    ctx.fillStyle = 'rgba(0,150,255,0.95)';
+    tempCalPoints.forEach(p => { ctx.beginPath(); ctx.arc(p.x,p.y,6,0,Math.PI*2); ctx.fill(); });
+    if(tempCalPoints.length === 2){
+      ctx.strokeStyle='rgba(0,150,255,0.95)'; ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(tempCalPoints[0].x,tempCalPoints[0].y); ctx.lineTo(tempCalPoints[1].x,tempCalPoints[1].y); ctx.stroke();
+    }
+    // measurement points (yellow)
+    ctx.fillStyle = 'rgba(255,200,60,0.95)';
+    measurePoints.forEach(p => { ctx.beginPath(); ctx.arc(p.x,p.y,6,0,Math.PI*2); ctx.fill(); });
+    if(measurePoints.length === 2){
+      ctx.strokeStyle='rgba(255,200,60,0.95)'; ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(measurePoints[0].x,measurePoints[0].y); ctx.lineTo(measurePoints[1].x,measurePoints[1].y); ctx.stroke();
+    }
+  }
+
+  // convert px distance -> cm if calibrationFactor exists
+  function pxToCm(px){
+    return (px * calibrationFactor);
+  }
+
+  // compute euclidean pixel distance
+  function pixelDistance(a,b){
+    const dx = a.x - b.x, dy = a.y - b.y;
+    return Math.sqrt(dx*dx + dy*dy);
+  }
+
+  // global click handler
+  window.addEventListener('click', (e) => {
+    // ignore clicks on top control bar area
+    const topRect = document.getElementById('top').getBoundingClientRect();
+    if (e.clientY >= topRect.top && e.clientY <= topRect.bottom) return;
+
+    if(mode === 'calibrating'){
+      tempCalPoints.push({x: e.clientX, y: e.clientY});
+      if(tempCalPoints.length === 2){
+        const px = pixelDistance(tempCalPoints[0], tempCalPoints[1]);
+        const known = parseFloat(prompt('Enter real length of reference object in cm (e.g. credit card = 8.56):','8.56'));
+        if(!known || isNaN(known) || px === 0){
+          alert('Invalid reference. Try again.');
+          tempCalPoints = [];
+        } else {
+          calibrationFactor = known / px; // cm per pixel
+          mode = 'idle';
+          measureBox.textContent = 'Calibrated ✓ — Tap two points to measure';
+        }
+      }
+    } else {
+      // measurement clicks (works in skip mode too but shows pixels if not calibrated)
+      measurePoints.push({x: e.clientX, y: e.clientY});
+      if(measurePoints.length > 2) measurePoints = measurePoints.slice(-2);
+      if(measurePoints.length === 2){
+        const px = pixelDistance(measurePoints[0], measurePoints[1]);
+        if(calibrationFactor){
+          const cm = pxToCm(px);
+          measureBox.textContent = `Distance: ${cm.toFixed(2)} cm`;
+        } else if(mode === 'skip'){
+          measureBox.textContent = `Distance: ${px.toFixed(0)} px (approx)`;
+        } else {
+          measureBox.textContent = `Please calibrate first (or Skip) — ${px.toFixed(0)} px`;
+        }
+      } else {
+        measureBox.textContent = 'Tap second point';
+      }
+    }
+    draw();
+  });
+
+  // buttons
+  calibrateBtn.addEventListener('click', () => {
+    mode = 'calibrating';
+    tempCalPoints = [];
+    measureBox.textContent = 'Calibration: tap both ends of reference object';
+  });
+
+  skipBtn.addEventListener('click', () => {
+    calibrationFactor = null;
+    mode = 'skip';
+    measureBox.textContent = 'Skip mode: results in pixels (approx)';
+  });
+
+  resetBtn.addEventListener('click', () => {
+    calibrationFactor = null;
+    tempCalPoints = [];
+    measurePoints = [];
+    mode = 'idle';
+    measureBox.textContent = 'Reset — tap Calibrate or Skip';
+    draw();
+  });
+
+  // initial hint
+  measureBox.textContent = 'Tap Calibrate to set scale (recommended) or Skip for pixels';
+
+  // redraw loop (keeps overlay fresh)
+  (function loop(){
+    draw();
+    requestAnimationFrame(loop);
+  })();
+
+})();
+</script>
+</body>
+</html>
